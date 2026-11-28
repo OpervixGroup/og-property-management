@@ -71,7 +71,9 @@ export async function synchronize(db, env) {
     return rows;
   });
 }
+const analysisRoles = ['Riesgo', 'Legal', 'COO', 'CEO', 'Equipo de TI'];
 const english = {
+  "Equipo de TI": "IT Team",
   "Proveedores": "Vendors",
   "Contratos": "Contracts",
   "Proyectos": "Projects",
@@ -161,7 +163,7 @@ export function page(db,kind,lang="es") {
   <h2>${t(kind)}</h2><details><summary>${t("Crear registro")}</summary><form method="post" action="/record"><input type="hidden" name="kind" value="${kind}"><label>${t("Nombre")}<input required maxlength="180" name="title"></label><label>${t("Responsable")}<select name="owner">${choices(roles)}</select></label><label>${t("Vencimiento")}<input type="date" name="due"></label><label>${t("Notas")}<textarea maxlength="2000" name="notes"></textarea></label><button>${t("Guardar")}</button></form></details>
   <div class="board">${workflows[kind].map(stage=>`<section class="lane"><strong>${t(stage)}</strong>${rows.filter(r=>r.kind===kind&&r.stage===stage).map(r=>`<article><b>${escape(r.title)}</b><p>${escape(r.notes)}</p><small>${escape(t(r.owner))} · ${escape(r.due)}</small><form method="post" action="/stage"><input type="hidden" name="id" value="${r.id}"><label>${t("Etapa")}<select name="stage">${choices([stage,...workflows[kind].filter(s=>s!==stage)])}</select></label><button>${t("Actualizar")}</button></form></article>`).join('')}</section>`).join('')}</div>
   <h2>${t("Seguimiento ejecutivo")}</h2>${review.map(r=>`<p>${escape(r.due)} · ${escape(t(r.owner))} · ${escape(r.title)}</p>`).join('') || t('Sin vencimientos pendientes para hoy.')}
-  <details><summary>${t("Análisis con IA")}</summary><form method="post" action="/brief"><label>${t("Perspectiva")}<select name="role">${choices(['Riesgo','Legal','COO','CEO'])}</select></label><button>${t("Analizar registros")}</button></form>${db.prepare('SELECT * FROM advice ORDER BY id DESC LIMIT 4').all().map(a=>`<p><b>${escape(t(a.role))}</b> · ${escape(a.created)}<br>${escape(a.brief)}</p>`).join('')}</details>
+  <details><summary>${t("Análisis con IA")}</summary><form method="post" action="/brief"><label>${t("Perspectiva")}<select name="role">${choices(analysisRoles)}</select></label><button>${t("Analizar registros")}</button></form>${db.prepare('SELECT * FROM advice ORDER BY id DESC LIMIT 5').all().map(a=>`<p><b>${escape(t(a.role))}</b> · ${escape(a.created)}<br>${escape(a.brief)}</p>`).join('')}</details>
   <h2>${t("Conexiones corporativas")}</h2>${sync.map(s=>`<details><summary>${escape(s.source)} · ${escape(t(s.status))}</summary><small>${t("Último intento")} ${escape(s.checked)}</small>${db.prepare('SELECT * FROM feed WHERE source=? ORDER BY department,title').all(s.source).map(f=>`<p>${escape(t(f.department))} · ${escape(f.title.replace(/^(Correo|Agenda)(?= ·)/, prefix=>t(prefix)).replace(/\(Sin asunto\)$/,()=>t('(Sin asunto)')))}</p>`).join('')}</details>`).join('')}</main></html>`;
 }
 export function start(env=process.env) {
@@ -201,7 +203,7 @@ export function start(env=process.env) {
         const row=db.prepare('SELECT kind FROM records WHERE id=?').get(data.id);if(!row||!workflows[row.kind].includes(data.stage))return fail(400,'Etapa inválida');
         kind=row.kind;db.prepare('UPDATE records SET stage=? WHERE id=?').run(data.stage,data.id);
       }else if(url.pathname==='/brief'){
-        if(!['Riesgo','Legal','COO','CEO'].includes(data.role))return fail(400,'Rol inválido');
+        if(!analysisRoles.includes(data.role))return fail(400,'Rol inválido');
         if(!env.OPENAI_API_KEY || !env.OG_AI_MODEL)return fail(503,'Configura el proveedor de IA en Headquarters.');
         const records=db.prepare('SELECT kind,stage,owner,due FROM records ORDER BY id DESC LIMIT 100').all();
         const response=await fetch('https://api.openai.com/v1/chat/completions',{method:'POST',headers:{Authorization:'Bearer '+env.OPENAI_API_KEY,'Content-Type':'application/json'},body:JSON.stringify({model:env.OG_AI_MODEL,messages:[{role:'system',content:'Resume en '+(lang==='en'?'inglés':'español')+' prioridades desde la perspectiva de '+data.role+'. Basa las observaciones solo en los metadatos. Identifica información faltante.'},{role:'user',content:JSON.stringify(records)}]}),signal:AbortSignal.timeout(40000)});
@@ -215,4 +217,6 @@ export function start(env=process.env) {
   }).listen(Number(env.OG_HQ_PORT||4180),'127.0.0.1');
 }
 if(process.argv[1] && import.meta.url===pathToFileURL(process.argv[1]).href)start();
+
+
 
