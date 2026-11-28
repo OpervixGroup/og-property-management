@@ -23,6 +23,7 @@ export function database(file) {
   db.exec(`CREATE TABLE IF NOT EXISTS prospect_details (
     record_id INTEGER PRIMARY KEY REFERENCES records(id), contact TEXT NOT NULL,
     source TEXT NOT NULL, next_action TEXT NOT NULL)`);
+  db.exec("CREATE TABLE IF NOT EXISTS advice_review (advice_id INTEGER PRIMARY KEY REFERENCES advice(id), decision TEXT NOT NULL CHECK(decision IN ('accepted','dismissed')), reviewed_at TEXT NOT NULL)");
   return db;
 }
 async function get(url, token) {
@@ -76,6 +77,7 @@ export async function synchronize(db, env) {
 }
 const analysisRoles = ['Riesgo', 'Legal', 'COO', 'CEO', 'Equipo de TI'];
 const english = {
+  "Borradores para revisar":"Drafts for your review","Aceptar":"Accept","Descartar":"Dismiss","Sin borradores pendientes.":"No drafts awaiting review.",
   "Sin actividad": "No activity", "Automatización IA": "AI automation",
   "Contacto comercial":"Business contact", "Fuente":"Lead source", "Próxima acción":"Next action",
   "Equipo de TI": "IT Team",
@@ -168,7 +170,7 @@ export function page(db,kind,lang="es") {
   <h2>${t(kind)}</h2><details><summary>${t("Crear registro")}</summary><form method="post" action="/record"><input type="hidden" name="kind" value="${kind}"><label>${t("Nombre")}<input required maxlength="180" name="title"></label><label>${t("Responsable")}<select name="owner">${choices(roles)}</select></label><label>${t("Vencimiento")}<input type="date" name="due"></label>${kind==="CRM"?`<label>${t("Contacto comercial")}<input name="contact" maxlength="240"></label><label>${t("Fuente")}<input name="source" maxlength="500"></label><label>${t("Próxima acción")}<input name="next_action" maxlength="500"></label>`:""}<label>${t("Notas")}<textarea maxlength="2000" name="notes"></textarea></label><button>${t("Guardar")}</button></form></details>
   <div class="board">${workflows[kind].map(stage=>`<section class="lane"><strong>${t(stage)}</strong>${rows.filter(r=>r.kind===kind&&r.stage===stage).map(r=>`<article><b>${escape(r.title)}</b><p>${escape(r.notes)}</p>${[[t("Contacto comercial"),r.contact],[t("Fuente"),r.source],[t("Próxima acción"),r.next_action]].filter(([,v])=>v).map(([label,value])=>`<p><strong>${label}</strong> · ${escape(value)}</p>`).join("")}<small>${escape(t(r.owner))} · ${escape(r.due)}</small><form method="post" action="/stage"><input type="hidden" name="id" value="${r.id}"><label>${t("Etapa")}<select name="stage">${choices([stage,...workflows[kind].filter(s=>s!==stage)])}</select></label><button>${t("Actualizar")}</button></form></article>`).join('')}</section>`).join('')}</div>
   <h2>${t("Seguimiento ejecutivo")}</h2>${review.map(r=>`<p>${escape(r.due)} · ${escape(t(r.owner))} · ${escape(r.title)}</p>`).join('') || t('Sin vencimientos pendientes para hoy.')}
-  <details><summary>${t("Análisis con IA")}</summary><form method="post" action="/brief"><label>${t("Perspectiva")}<select name="role">${choices(analysisRoles)}</select></label><button>${t("Analizar registros")}</button></form>${db.prepare('SELECT * FROM advice ORDER BY id DESC LIMIT 5').all().map(a=>`<p><b>${escape(t(a.role))}</b> · ${escape(a.created)}<br>${escape(a.brief)}</p>`).join('')}</details>
+  <details><summary>${t("Análisis con IA")}</summary><form method="post" action="/brief"><label>${t("Perspectiva")}<select name="role">${choices(analysisRoles)}</select></label><button>${t("Analizar registros")}</button></form><h3>${t("Borradores para revisar")}</h3>${db.prepare('SELECT a.* FROM advice a LEFT JOIN advice_review r ON r.advice_id=a.id WHERE r.advice_id IS NULL ORDER BY a.id DESC').all().map(a=>`<article><b>${escape(t(a.role))}</b> · ${escape(a.created)}<p style="white-space:pre-wrap">${escape(a.brief)}</p><form method="post" action="/review"><input type="hidden" name="id" value="${a.id}"><button name="decision" value="accepted">${t("Aceptar")}</button><button name="decision" value="dismissed">${t("Descartar")}</button></form></article>`).join('') || t("Sin borradores pendientes.")}</details>
   <h2>${t("Conexiones corporativas")}</h2>${sync.map(s=>`<details><summary>${escape(t(s.source))} · ${escape(t(s.status))}</summary><small>${t("Último intento")} ${escape(s.checked)}</small>${db.prepare('SELECT * FROM feed WHERE source=? ORDER BY department,title').all(s.source).map(f=>`<p>${escape(t(f.department))} · ${escape(f.title.replace(/^(Correo|Agenda)(?= ·)/, prefix=>t(prefix)).replace(/\(Sin asunto\)$/,()=>t('(Sin asunto)')))}</p>`).join('')}</details>`).join('')}</main></html>`;
 }
 export async function automaticAnalysis(db, env, request = fetch) {
@@ -186,7 +188,7 @@ export async function automaticAnalysis(db, env, request = fetch) {
     method:'POST', signal:AbortSignal.timeout(40000),
     headers:{Authorization:'Bearer '+env.OPENAI_API_KEY,'Content-Type':'application/json'},
     body:JSON.stringify({model:env.OG_AI_MODEL,response_format:{type:'json_object'},messages:[
-      {role:'system',content:'Return a JSON object keyed exactly by '+JSON.stringify(analysisRoles)+'. For each key provide a short recommendation in Spanish followed by English. Use only supplied aggregate workflow metadata. Acknowledge missing or stale sources. Do not claim access to messages, contracts or amounts. Never claim to execute actions.'},
+      {role:'system',content:'Return a JSON object keyed exactly by '+JSON.stringify(analysisRoles)+'. For each key provide two concise proposed options for Miguel to review, each in Spanish and English. Use only supplied aggregate workflow metadata. Acknowledge missing or stale sources. Do not claim access to messages, contracts or amounts. Never claim to execute actions.'},
       {role:'user',content:input}
     ]})
   });
@@ -258,11 +260,16 @@ export function start(env=process.env) {
       }else if(url.pathname==='/stage'){
         const row=db.prepare('SELECT kind FROM records WHERE id=?').get(data.id);if(!row||!workflows[row.kind].includes(data.stage))return fail(400,'Etapa inválida');
         kind=row.kind;db.prepare('UPDATE records SET stage=? WHERE id=?').run(data.stage,data.id);
+      }else if(url.pathname==='/review'){
+        if(!['accepted','dismissed'].includes(data.decision))return fail(400,'Registro inválido');
+        const row=db.prepare('SELECT id FROM advice WHERE id=?').get(data.id || '');
+        if(!row)return fail(404,'Registro inválido');
+        db.prepare('INSERT OR IGNORE INTO advice_review VALUES(?,?,?)').run(row.id,data.decision,new Date().toISOString());
       }else if(url.pathname==='/brief'){
         if(!analysisRoles.includes(data.role))return fail(400,'Rol inválido');
         if(!env.OPENAI_API_KEY || !env.OG_AI_MODEL)return fail(503,'Configura el proveedor de IA en Headquarters.');
         const records=db.prepare('SELECT kind,stage,owner,due FROM records ORDER BY id DESC LIMIT 100').all();
-        const response=await fetch('https://api.openai.com/v1/chat/completions',{method:'POST',headers:{Authorization:'Bearer '+env.OPENAI_API_KEY,'Content-Type':'application/json'},body:JSON.stringify({model:env.OG_AI_MODEL,messages:[{role:'system',content:'Resume en '+(lang==='en'?'inglés':'español')+' prioridades desde la perspectiva de '+data.role+'. Basa las observaciones solo en los metadatos. Identifica información faltante.'},{role:'user',content:JSON.stringify(records)}]}),signal:AbortSignal.timeout(40000)});
+        const response=await fetch('https://api.openai.com/v1/chat/completions',{method:'POST',headers:{Authorization:'Bearer '+env.OPENAI_API_KEY,'Content-Type':'application/json'},body:JSON.stringify({model:env.OG_AI_MODEL,messages:[{role:'system',content:'Resume en '+(lang==='en'?'inglés':'español')+' prioridades desde la perspectiva de '+data.role+'. Basa las observaciones solo en los metadatos. Presenta dos opciones como borradores para revisión por Miguel. Identifica información faltante.'},{role:'user',content:JSON.stringify(records)}]}),signal:AbortSignal.timeout(40000)});
         if(!response.ok)return fail(502,'Análisis temporalmente indisponible');
         const note=(await response.json()).choices?.[0]?.message?.content;
         if(!note)return fail(502,'Análisis vacío');
