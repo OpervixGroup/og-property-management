@@ -31,6 +31,20 @@ async function get(url, token) {
   if (!response.ok) throw Error('HTTP '+response.status);
   return response.json();
 }
+async function graphAccessToken(env) {
+  if (!env.OG_GRAPH_CLIENT_SECRET) return env.OG_GRAPH_TOKEN;
+  const guid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+  if (!guid.test(env.OG_GRAPH_TENANT_ID) || !guid.test(env.OG_GRAPH_CLIENT_ID)) throw Error('Invalid Graph identity');
+  const response = await fetch('https://login.microsoftonline.com/'+env.OG_GRAPH_TENANT_ID+'/oauth2/v2.0/token', {
+    method:'POST', redirect:'error', signal:AbortSignal.timeout(20000),
+    body:new URLSearchParams({grant_type:'client_credentials',scope:'https://graph.microsoft.com/.default',
+      client_id:env.OG_GRAPH_CLIENT_ID,client_secret:env.OG_GRAPH_CLIENT_SECRET})
+  });
+  if (!response.ok) throw Error('Graph authentication failed');
+  const result = await response.json();
+  if (result.token_type?.toLowerCase() !== 'bearer' || !result.access_token) throw Error('Invalid Graph response');
+  return result.access_token;
+}
 export async function synchronize(db, env) {
   async function run(source, configured, job) {
     let status = 'Pendiente de configuración';
@@ -44,7 +58,7 @@ export async function synchronize(db, env) {
           for (const row of rows) insert.run(source,...row);
           db.exec('COMMIT');
         } catch(error) { db.exec('ROLLBACK'); throw error; }
-        status = 'Actualizado';
+        status = source==='Microsoft 365' ? 'En vivo' : 'Actualizado';
       } catch { status = 'Falló la actualización'; }
     }
     db.prepare('INSERT OR REPLACE INTO sync VALUES(?,?,?)').run(source,status,new Date().toISOString());
@@ -61,14 +75,18 @@ export async function synchronize(db, env) {
       if(vendors.length<100) return rows;
     }
   });
-  await run('Microsoft 365',env.OG_GRAPH_TOKEN && env.OG_MAILBOXES,async () => {
+  await run('Microsoft 365',(env.OG_GRAPH_TOKEN || env.OG_GRAPH_CLIENT_SECRET) && env.OG_MAILBOXES,async () => {
     const rows=[];
-    for(const [dept,email] of Object.entries(JSON.parse(env.OG_MAILBOXES))) {
+    const mailboxes=Object.entries(JSON.parse(env.OG_MAILBOXES));
+    const expected=Number(env.OG_GRAPH_EXPECTED_MAILBOXES || mailboxes.length);
+    if (!mailboxes.length || mailboxes.length!==expected || new Set(mailboxes.map(([,address])=>address.toLowerCase())).size!==expected) throw Error('Incomplete mailbox configuration');
+    const token=await graphAccessToken(env);
+    for(const [dept,email] of mailboxes) {
       if(!/^[\w.+-]+@opervixgroup\.com$/i.test(email)) throw Error('Mailbox domain');
       const root='https://graph.microsoft.com/v1.0/users/'+encodeURIComponent(email);
       const end=new Date(Date.now()+7*86400000).toISOString();
       for(const [prefix,path] of [['Correo','/mailFolders/inbox/messages?$top=20&$orderby=receivedDateTime%20desc&$select=id,subject'],['Agenda','/calendarView?startDateTime='+today()+'T00:00:00Z&endDateTime='+end+'&$top=50&$orderby=start/dateTime&$select=id,subject,start']]) {
-        const data=await get(root+path,env.OG_GRAPH_TOKEN);
+        const data=await get(root+path,token);
         for(const v of data.value) rows.push([prefix+':'+v.id,dept,prefix+' · '+(v.start?.dateTime?.slice(0,16).replace('T',' ') || '')+' '+(v.subject || '(Sin asunto)')]);
       }
     }
@@ -77,6 +95,7 @@ export async function synchronize(db, env) {
 }
 const analysisRoles = ['Riesgo', 'Legal', 'COO', 'CEO', 'Equipo de TI'];
 const english = {
+  "En vivo":"Live",
   "Borradores para revisar":"Drafts for your review","Aceptar":"Accept","Descartar":"Dismiss","Sin borradores pendientes.":"No drafts awaiting review.",
   "Sin actividad": "No activity", "Automatización IA": "AI automation",
   "Contacto comercial":"Business contact", "Fuente":"Lead source", "Próxima acción":"Next action",
