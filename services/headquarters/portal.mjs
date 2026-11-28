@@ -20,6 +20,9 @@ export function database(file) {
     CREATE TABLE IF NOT EXISTS feed(source TEXT, external_id TEXT, department TEXT, title TEXT, PRIMARY KEY(source,external_id,department));
     CREATE TABLE IF NOT EXISTS sync(source TEXT PRIMARY KEY, status TEXT, checked TEXT);
     CREATE TABLE IF NOT EXISTS advice(id INTEGER PRIMARY KEY, role TEXT, brief TEXT, created TEXT);`);
+  db.exec(`CREATE TABLE IF NOT EXISTS prospect_details (
+    record_id INTEGER PRIMARY KEY REFERENCES records(id), contact TEXT NOT NULL,
+    source TEXT NOT NULL, next_action TEXT NOT NULL)`);
   return db;
 }
 async function get(url, token) {
@@ -73,6 +76,7 @@ export async function synchronize(db, env) {
 }
 const analysisRoles = ['Riesgo', 'Legal', 'COO', 'CEO', 'Equipo de TI'];
 const english = {
+  "Contacto comercial":"Business contact", "Fuente":"Lead source", "Próxima acción":"Next action",
   "Equipo de TI": "IT Team",
   "Proveedores": "Vendors",
   "Contratos": "Contracts",
@@ -154,14 +158,14 @@ export function page(db,kind,lang="es") {
   const choices = values => values.map(v=>`<option value="${escape(v)}">${escape(t(v))}</option>`).join("");
   const tabs=Object.keys(workflows);
   if(!tabs.includes(kind)) kind='CRM';
-  const rows=db.prepare('SELECT * FROM records ORDER BY length(due)=0,due,id DESC').all();
+  const rows=db.prepare('SELECT records.*, contact, source, next_action FROM records LEFT JOIN prospect_details ON records.id=prospect_details.record_id ORDER BY length(due)=0,due,id DESC').all();
   const sync=db.prepare('SELECT * FROM sync').all();
   const review=rows.filter(r=>r.due && r.due<=today() && !['Ganado','Cerrado','Archivado','Completado'].includes(r.stage));
   return `<!doctype html><html lang="${lang}"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Opervix Headquarters</title><style>
   *{box-sizing:border-box}body{margin:0;background:#f8f6f0;color:#172c42;font:16px system-ui}header{background:#142a40;color:white;padding:20px 5%;display:flex;gap:18px;align-items:center}header img{width:56px}main{max-width:1250px;margin:auto;padding:24px}h1{font:2rem Georgia;margin:0}h2{font:1.55rem Georgia}nav,.board,form{display:flex;gap:10px;flex-wrap:wrap}nav a,button{padding:9px 13px;border-radius:5px;background:#193852;color:white;text-decoration:none;border:0;cursor:pointer}a[aria-current=true]{background:#674f2c}.lane,details{background:#fff;border:1px solid #d9d4c8;padding:14px;border-radius:8px}.lane{flex:1;min-width:160px}article{border-top:2px solid #bcaa83;margin:10px 0;padding:10px 0}input,select,textarea{padding:8px;max-width:100%}small{color:#536271}details{margin:12px 0}summary{cursor:pointer;font-weight:600}label{display:grid;gap:4px}p{overflow-wrap:anywhere}</style>
   <header><img alt="Opervix" src="/opervix-logo-luxury.webp"><h1>Headquarters</h1><nav style="margin-left:auto" aria-label="Idioma / Language">${["es","en"].map(code=>`<a lang="${code}" aria-current="${code===lang}" href="/?view=${encodeURIComponent(kind)}&amp;lang=${code}">${code==="es"?"Español":"English"}</a>`).join("")}</nav></header><main><nav>${tabs.map(t=>`<a aria-current="${kind===t}" href="/?view=${encodeURIComponent(t)}">${translate(t,lang)}</a>`).join('')}</nav>
-  <h2>${t(kind)}</h2><details><summary>${t("Crear registro")}</summary><form method="post" action="/record"><input type="hidden" name="kind" value="${kind}"><label>${t("Nombre")}<input required maxlength="180" name="title"></label><label>${t("Responsable")}<select name="owner">${choices(roles)}</select></label><label>${t("Vencimiento")}<input type="date" name="due"></label><label>${t("Notas")}<textarea maxlength="2000" name="notes"></textarea></label><button>${t("Guardar")}</button></form></details>
-  <div class="board">${workflows[kind].map(stage=>`<section class="lane"><strong>${t(stage)}</strong>${rows.filter(r=>r.kind===kind&&r.stage===stage).map(r=>`<article><b>${escape(r.title)}</b><p>${escape(r.notes)}</p><small>${escape(t(r.owner))} · ${escape(r.due)}</small><form method="post" action="/stage"><input type="hidden" name="id" value="${r.id}"><label>${t("Etapa")}<select name="stage">${choices([stage,...workflows[kind].filter(s=>s!==stage)])}</select></label><button>${t("Actualizar")}</button></form></article>`).join('')}</section>`).join('')}</div>
+  <h2>${t(kind)}</h2><details><summary>${t("Crear registro")}</summary><form method="post" action="/record"><input type="hidden" name="kind" value="${kind}"><label>${t("Nombre")}<input required maxlength="180" name="title"></label><label>${t("Responsable")}<select name="owner">${choices(roles)}</select></label><label>${t("Vencimiento")}<input type="date" name="due"></label>${kind==="CRM"?`<label>${t("Contacto comercial")}<input name="contact" maxlength="240"></label><label>${t("Fuente")}<input name="source" maxlength="500"></label><label>${t("Próxima acción")}<input name="next_action" maxlength="500"></label>`:""}<label>${t("Notas")}<textarea maxlength="2000" name="notes"></textarea></label><button>${t("Guardar")}</button></form></details>
+  <div class="board">${workflows[kind].map(stage=>`<section class="lane"><strong>${t(stage)}</strong>${rows.filter(r=>r.kind===kind&&r.stage===stage).map(r=>`<article><b>${escape(r.title)}</b><p>${escape(r.notes)}</p>${[[t("Contacto comercial"),r.contact],[t("Fuente"),r.source],[t("Próxima acción"),r.next_action]].filter(([,v])=>v).map(([label,value])=>`<p><strong>${label}</strong> · ${escape(value)}</p>`).join("")}<small>${escape(t(r.owner))} · ${escape(r.due)}</small><form method="post" action="/stage"><input type="hidden" name="id" value="${r.id}"><label>${t("Etapa")}<select name="stage">${choices([stage,...workflows[kind].filter(s=>s!==stage)])}</select></label><button>${t("Actualizar")}</button></form></article>`).join('')}</section>`).join('')}</div>
   <h2>${t("Seguimiento ejecutivo")}</h2>${review.map(r=>`<p>${escape(r.due)} · ${escape(t(r.owner))} · ${escape(r.title)}</p>`).join('') || t('Sin vencimientos pendientes para hoy.')}
   <details><summary>${t("Análisis con IA")}</summary><form method="post" action="/brief"><label>${t("Perspectiva")}<select name="role">${choices(analysisRoles)}</select></label><button>${t("Analizar registros")}</button></form>${db.prepare('SELECT * FROM advice ORDER BY id DESC LIMIT 5').all().map(a=>`<p><b>${escape(t(a.role))}</b> · ${escape(a.created)}<br>${escape(a.brief)}</p>`).join('')}</details>
   <h2>${t("Conexiones corporativas")}</h2>${sync.map(s=>`<details><summary>${escape(s.source)} · ${escape(t(s.status))}</summary><small>${t("Último intento")} ${escape(s.checked)}</small>${db.prepare('SELECT * FROM feed WHERE source=? ORDER BY department,title').all(s.source).map(f=>`<p>${escape(t(f.department))} · ${escape(f.title.replace(/^(Correo|Agenda)(?= ·)/, prefix=>t(prefix)).replace(/\(Sin asunto\)$/,()=>t('(Sin asunto)')))}</p>`).join('')}</details>`).join('')}</main></html>`;
@@ -198,7 +202,14 @@ export function start(env=process.env) {
       let kind=data.kind;
       if(url.pathname==='/record'){
         if(!Object.hasOwn(workflows,kind)||!roles.includes(data.owner)||!data.title?.trim()||data.title.length>180||data.notes?.length>2000||(data.due&&!/^\d{4}-\d{2}-\d{2}$/.test(data.due)))return fail(400,'Registro inválido');
-        db.prepare('INSERT INTO records(kind,title,owner,stage,due,notes) VALUES(?,?,?,?,?,?)').run(kind,data.title.trim(),data.owner,workflows[kind][0],data.due||'',data.notes||'');
+        const {contact='',source='',next_action=''}=data;
+        if(contact.length>240||source.length>500||next_action.length>500)return fail(400,'Registro inválido');
+        db.exec('BEGIN');
+        try {
+          const result=db.prepare('INSERT INTO records(kind,title,owner,stage,due,notes) VALUES(?,?,?,?,?,?)').run(kind,data.title.trim(),data.owner,workflows[kind][0],data.due||'',data.notes||'');
+          if(kind==='CRM')db.prepare('INSERT INTO prospect_details VALUES(?,?,?,?)').run(result.lastInsertRowid,contact,source,next_action);
+          db.exec('COMMIT');
+        } catch(error) { db.exec('ROLLBACK'); throw error; }
       }else if(url.pathname==='/stage'){
         const row=db.prepare('SELECT kind FROM records WHERE id=?').get(data.id);if(!row||!workflows[row.kind].includes(data.stage))return fail(400,'Etapa inválida');
         kind=row.kind;db.prepare('UPDATE records SET stage=? WHERE id=?').run(data.stage,data.id);
