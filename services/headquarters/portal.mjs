@@ -76,6 +76,7 @@ export async function synchronize(db, env) {
 }
 const analysisRoles = ['Riesgo', 'Legal', 'COO', 'CEO', 'Equipo de TI'];
 const english = {
+  "Sin actividad": "No activity", "Automatización IA": "AI automation",
   "Contacto comercial":"Business contact", "Fuente":"Lead source", "Próxima acción":"Next action",
   "Equipo de TI": "IT Team",
   "Proveedores": "Vendors",
@@ -168,14 +169,58 @@ export function page(db,kind,lang="es") {
   <div class="board">${workflows[kind].map(stage=>`<section class="lane"><strong>${t(stage)}</strong>${rows.filter(r=>r.kind===kind&&r.stage===stage).map(r=>`<article><b>${escape(r.title)}</b><p>${escape(r.notes)}</p>${[[t("Contacto comercial"),r.contact],[t("Fuente"),r.source],[t("Próxima acción"),r.next_action]].filter(([,v])=>v).map(([label,value])=>`<p><strong>${label}</strong> · ${escape(value)}</p>`).join("")}<small>${escape(t(r.owner))} · ${escape(r.due)}</small><form method="post" action="/stage"><input type="hidden" name="id" value="${r.id}"><label>${t("Etapa")}<select name="stage">${choices([stage,...workflows[kind].filter(s=>s!==stage)])}</select></label><button>${t("Actualizar")}</button></form></article>`).join('')}</section>`).join('')}</div>
   <h2>${t("Seguimiento ejecutivo")}</h2>${review.map(r=>`<p>${escape(r.due)} · ${escape(t(r.owner))} · ${escape(r.title)}</p>`).join('') || t('Sin vencimientos pendientes para hoy.')}
   <details><summary>${t("Análisis con IA")}</summary><form method="post" action="/brief"><label>${t("Perspectiva")}<select name="role">${choices(analysisRoles)}</select></label><button>${t("Analizar registros")}</button></form>${db.prepare('SELECT * FROM advice ORDER BY id DESC LIMIT 5').all().map(a=>`<p><b>${escape(t(a.role))}</b> · ${escape(a.created)}<br>${escape(a.brief)}</p>`).join('')}</details>
-  <h2>${t("Conexiones corporativas")}</h2>${sync.map(s=>`<details><summary>${escape(s.source)} · ${escape(t(s.status))}</summary><small>${t("Último intento")} ${escape(s.checked)}</small>${db.prepare('SELECT * FROM feed WHERE source=? ORDER BY department,title').all(s.source).map(f=>`<p>${escape(t(f.department))} · ${escape(f.title.replace(/^(Correo|Agenda)(?= ·)/, prefix=>t(prefix)).replace(/\(Sin asunto\)$/,()=>t('(Sin asunto)')))}</p>`).join('')}</details>`).join('')}</main></html>`;
+  <h2>${t("Conexiones corporativas")}</h2>${sync.map(s=>`<details><summary>${escape(t(s.source))} · ${escape(t(s.status))}</summary><small>${t("Último intento")} ${escape(s.checked)}</small>${db.prepare('SELECT * FROM feed WHERE source=? ORDER BY department,title').all(s.source).map(f=>`<p>${escape(t(f.department))} · ${escape(f.title.replace(/^(Correo|Agenda)(?= ·)/, prefix=>t(prefix)).replace(/\(Sin asunto\)$/,()=>t('(Sin asunto)')))}</p>`).join('')}</details>`).join('')}</main></html>`;
 }
+export async function automaticAnalysis(db, env, request = fetch) {
+  if (!env.OPENAI_API_KEY || !env.OG_AI_MODEL) return 'Pendiente de configuración';
+  const records = db.prepare('SELECT kind,stage,owner,due,COUNT(*) AS total FROM records GROUP BY kind,stage,owner,due ORDER BY kind,stage,owner,due').all();
+  const feeds = db.prepare('SELECT source,department,COUNT(*) AS total FROM feed GROUP BY source,department ORDER BY source,department').all();
+  const connections = db.prepare("SELECT source,status FROM sync WHERE source IN ('Microsoft 365','QuickBooks') ORDER BY source").all();
+  if (!records.length && !feeds.length) return 'Sin actividad';
+  const input = JSON.stringify({day:today(), records, feeds, connections});
+  const signature = createHash('sha256').update(env.OG_AI_MODEL + input).digest('hex');
+  db.exec('CREATE TABLE IF NOT EXISTS ai_cycle (id INTEGER PRIMARY KEY CHECK(id=1), signature TEXT NOT NULL)');
+  const current = () => db.prepare('SELECT signature FROM ai_cycle WHERE id=1').get()?.signature;
+  if (current() === signature) return 'Actualizado';
+  const response = await request('https://api.openai.com/v1/chat/completions', {
+    method:'POST', signal:AbortSignal.timeout(40000),
+    headers:{Authorization:'Bearer '+env.OPENAI_API_KEY,'Content-Type':'application/json'},
+    body:JSON.stringify({model:env.OG_AI_MODEL,response_format:{type:'json_object'},messages:[
+      {role:'system',content:'Return a JSON object keyed exactly by '+JSON.stringify(analysisRoles)+'. For each key provide a short recommendation in Spanish followed by English. Use only supplied aggregate workflow metadata. Acknowledge missing or stale sources. Do not claim access to messages, contracts or amounts. Never claim to execute actions.'},
+      {role:'user',content:input}
+    ]})
+  });
+  if (!response.ok) throw Error('AI request failed');
+  const notes = JSON.parse((await response.json()).choices?.[0]?.message?.content || '{}');
+  if (!analysisRoles.every(role => typeof notes[role]==='string' && notes[role].trim() && notes[role].length<=4000)) throw Error('Incomplete AI analysis');
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    if (current() !== signature) {
+      const add = db.prepare('INSERT INTO advice(role,brief,created) VALUES(?,?,?)');
+      const stamp = new Date().toISOString();
+      for (const role of analysisRoles) add.run(role,notes[role],stamp);
+      db.prepare('INSERT OR REPLACE INTO ai_cycle VALUES(1,?)').run(signature);
+    }
+    db.exec('COMMIT');
+  } catch (error) { db.exec('ROLLBACK'); throw error; }
+  return 'Actualizado';
+}
+
 export function start(env=process.env) {
   if(!env.OG_HQ_PASSWORD || env.OG_HQ_PASSWORD.length<20 || !env.OG_HQ_DB) throw Error('Set OG_HQ_DB and OG_HQ_PASSWORD (20+ characters)');
   const db=database(env.OG_HQ_DB);
   const hash=s=>createHash('sha256').update(s).digest();
   const expected=hash('Basic '+Buffer.from('admin:'+env.OG_HQ_PASSWORD).toString('base64'));
-  const refresh=async()=>{try{await synchronize(db,env)}finally{setTimeout(refresh,900000).unref()}};
+  const refresh=async()=>{
+    let status='Falló la actualización';
+    try {
+      await synchronize(db,env);
+      status=await automaticAnalysis(db,env);
+    } catch { /* The next cycle retries failed work. */ }
+    try {
+      db.prepare('INSERT OR REPLACE INTO sync VALUES(?,?,?)').run('Automatización IA',status,new Date().toISOString());
+    } finally { setTimeout(refresh,900000).unref(); }
+  };
   void refresh();
   return http.createServer(async(req,res)=>{
     const requestUrl=new URL(req.url,'http://localhost');
