@@ -317,6 +317,7 @@ export function start(env=process.env) {
   void refresh();
   return http.createServer(async(req,res)=>{
     const requestUrl=new URL(req.url,'http://localhost');
+    const mount=requestUrl.pathname==='/platform'||requestUrl.pathname.startsWith('/platform/')?'/platform':'';
     const requested=requestUrl.searchParams.get('lang');
     const lang=['es','en'].includes(requested)?requested:(/(?:^|; )og_lang=en(?:;|$)/.test(req.headers.cookie||'')?'en':'es');
     if(['es','en'].includes(requested))res.setHeader('Set-Cookie','og_lang='+lang+'; Path=/; SameSite=Lax; HttpOnly');
@@ -337,12 +338,17 @@ export function start(env=process.env) {
     if(!timingSafeEqual(expected,hash(req.headers.authorization || ''))) {res.setHeader('WWW-Authenticate','Basic realm="Opervix HQ CRM"');return fail(401,'Acceso privado');}
     try {
       const url=new URL(req.url,'http://localhost');
+      if(mount)url.pathname=url.pathname.slice(mount.length)||'/';
       if(req.method==='GET' && url.pathname==='/opervix-logo-luxury.webp') {
         const {readFile}=await import('node:fs/promises');
         const logo=await readFile(new URL('../../public/opervix-logo-luxury.webp',import.meta.url));
         res.setHeader('Content-Type','image/webp');return res.end(logo);
       }
-      if(req.method==='GET' && url.pathname==='/') {res.setHeader('Content-Type','text/html; charset=utf-8');return res.end(page(db,url.searchParams.get('view'),lang));}
+      if(req.method==='GET' && url.pathname==='/') {
+        res.setHeader('Content-Type','text/html; charset=utf-8');
+        const html=page(db,url.searchParams.get('view'),lang);
+        return res.end(mount?html.replace(/(href|action|src)="\/(?!\/)/g,'$1="/platform/'):html);
+      }
       if(req.method!=='POST') return fail(404,'Ruta desconocida');
       if(!req.headers.origin || new URL(req.headers.origin).host!==req.headers.host) return fail(403,'Origen inválido');
       let body='';for await(const chunk of req){body+=chunk;if(Buffer.byteLength(body)>10000)return fail(413,'Formulario demasiado grande');}
@@ -398,7 +404,7 @@ export function start(env=process.env) {
         if(!note)return fail(502,'Análisis vacío');
         db.prepare('INSERT INTO advice(role,brief,created) VALUES(?,?,?)').run(data.role,note,new Date().toISOString());
       }else return fail(404,'Ruta desconocida');
-      res.writeHead(303,{Location:'/?view='+encodeURIComponent(kind||'CRM')});res.end();
+      res.writeHead(303,{Location:mount+'/?view='+encodeURIComponent(kind||'CRM')});res.end();
     }catch{return fail(500,'No se pudo completar la operación');}
   }).listen(Number(env.OG_HQ_PORT||4180),'127.0.0.1');
 }
