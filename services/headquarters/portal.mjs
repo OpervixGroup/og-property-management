@@ -1,3 +1,4 @@
+import {departmentalDrafts} from './departmental-drafts.mjs';
 import http from 'node:http';
 import { DatabaseSync } from 'node:sqlite';
 import { timingSafeEqual, createHash } from 'node:crypto';
@@ -18,13 +19,67 @@ export function database(file) {
   db.exec(`PRAGMA journal_mode=WAL;
     CREATE TABLE IF NOT EXISTS records(id INTEGER PRIMARY KEY, kind TEXT, title TEXT, owner TEXT, stage TEXT, due TEXT, notes TEXT);
     CREATE TABLE IF NOT EXISTS feed(source TEXT, external_id TEXT, department TEXT, title TEXT, PRIMARY KEY(source,external_id,department));
+    CREATE INDEX IF NOT EXISTS feed_source_department_title ON feed(source,department,title);
     CREATE TABLE IF NOT EXISTS sync(source TEXT PRIMARY KEY, status TEXT, checked TEXT);
     CREATE TABLE IF NOT EXISTS advice(id INTEGER PRIMARY KEY, role TEXT, brief TEXT, created TEXT);`);
   db.exec(`CREATE TABLE IF NOT EXISTS prospect_details (
     record_id INTEGER PRIMARY KEY REFERENCES records(id), contact TEXT NOT NULL,
     source TEXT NOT NULL, next_action TEXT NOT NULL)`);
   db.exec("CREATE TABLE IF NOT EXISTS advice_review (advice_id INTEGER PRIMARY KEY REFERENCES advice(id), decision TEXT NOT NULL CHECK(decision IN ('accepted','dismissed')), reviewed_at TEXT NOT NULL)");
+  db.exec('CREATE TABLE IF NOT EXISTS website_requests(submission TEXT PRIMARY KEY, record_id INTEGER NOT NULL REFERENCES records(id)); CREATE TABLE IF NOT EXISTS prospect_reviews(record_id INTEGER NOT NULL REFERENCES records(id), stage TEXT NOT NULL, role TEXT NOT NULL, PRIMARY KEY(record_id,stage,role))');
+  db.exec('CREATE TABLE IF NOT EXISTS prospect_decisions(record_id INTEGER,stage TEXT,role TEXT,decision TEXT,decided TEXT,PRIMARY KEY(record_id,stage,role))');
+  db.exec('CREATE TABLE IF NOT EXISTS prospect_review_snapshot(record_id INTEGER, stage TEXT, role TEXT, text TEXT, PRIMARY KEY(record_id,stage,role))');
+  db.exec('CREATE TABLE IF NOT EXISTS prospect_ai(record_id INTEGER,stage TEXT,role TEXT,es TEXT NOT NULL,en TEXT NOT NULL,PRIMARY KEY(record_id,stage,role))');
   return db;
+}
+export async function generateProspectDrafts(db,env,request=fetch){
+  if(!env.OPENAI_API_KEY || !env.OG_AI_MODEL)return 0;
+  const pending=db.prepare(`SELECT r.id,r.stage,r.due FROM records r WHERE r.kind='CRM'
+    AND (SELECT count(*) FROM prospect_ai a WHERE a.record_id=r.id AND a.stage=r.stage)<5
+    ORDER BY r.id LIMIT 10`).all();
+  for(const record of pending){
+    const response=await request('https://api.openai.com/v1/chat/completions',{method:'POST',signal:AbortSignal.timeout(40000),
+      headers:{Authorization:'Bearer '+env.OPENAI_API_KEY,'Content-Type':'application/json'},
+      body:JSON.stringify({model:env.OG_AI_MODEL,response_format:{type:'json_object'},messages:[
+        {role:'system',content:'Draft one concrete next review step per department for this CRM stage. Use only supplied workflow metadata. Provide Spanish and English. Do not claim action taken. Return JSON keyed by '+analysisRoles.join(', ')+', each containing es and en strings.'},
+        {role:'user',content:JSON.stringify({stage:record.stage,due:record.due||null})}]})});
+    if(!response.ok)throw Error('Prospect AI unavailable');
+    const drafts=JSON.parse((await response.json()).choices?.[0]?.message?.content||'null');
+    if(!analysisRoles.every(role=>['es','en'].every(lang=>typeof drafts?.[role]?.[lang]==='string' && drafts[role][lang].trim() && drafts[role][lang].length<=2000)))throw Error('Incomplete prospect drafts');
+    db.exec('BEGIN IMMEDIATE');
+    try{
+      const add=db.prepare('INSERT OR IGNORE INTO prospect_ai SELECT id,stage,?,?,? FROM records WHERE id=? AND stage=?');
+      for(const role of analysisRoles)add.run(role,drafts[role].es,drafts[role].en,record.id,record.stage);
+      db.exec('COMMIT');
+    }catch(error){db.exec('ROLLBACK');throw error;}
+  }
+  return pending.length;
+}
+export function captureWebsiteRequest(db, body) {
+  if (!body || typeof body !== 'object') throw new TypeError('Invalid request');
+  const fields = {};
+  for (const [key, limit] of Object.entries({submission:200,name:180,email:240,organization:180,service:200,message:2000,campaign:180,medium:40})) {
+    const value = body[key] ?? '';
+    if (typeof value !== 'string' || value.length > limit) throw new TypeError('Invalid field');
+    fields[key] = value.trim();
+  }
+  if (!fields.submission || !fields.name || !fields.organization || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(fields.email)) throw new TypeError('Missing contact details');
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const previous = db.prepare('SELECT record_id FROM website_requests WHERE submission=?').get(fields.submission);
+    if (previous) { db.exec('COMMIT'); return false; }
+    const record = db.prepare("INSERT INTO records(kind,title,owner,stage,due,notes) VALUES('CRM',?,'Ventas','Prospecto','',?)").run(fields.organization,[fields.service,fields.message].filter(Boolean).join('\n'));
+    const id = record.lastInsertRowid;
+    db.prepare('INSERT INTO prospect_details VALUES(?,?,?,?)').run(id,fields.name+' <'+fields.email+'>',['www.opervixgroup.com',fields.medium,fields.campaign].filter(Boolean).join(' / '),'Revisar solicitud');
+    db.prepare('INSERT INTO website_requests VALUES(?,?)').run(fields.submission,id);
+    queueProspectReviews(db,id,'Prospecto');
+    db.exec('COMMIT');
+    return true;
+  } catch (error) { db.exec('ROLLBACK'); throw error; }
+}
+function queueProspectReviews(db,id,stage) {
+  const insert=db.prepare('INSERT OR IGNORE INTO prospect_reviews VALUES(?,?,?)');
+  for (const role of analysisRoles) insert.run(id,stage,role);
 }
 async function get(url, token) {
   const response = await fetch(url, {headers:{Authorization:'Bearer '+token,Accept:'application/json'},signal:AbortSignal.timeout(20000)});
@@ -180,16 +235,32 @@ export function page(db,kind,lang="es") {
   const choices = values => values.map(v=>`<option value="${escape(v)}">${escape(t(v))}</option>`).join("");
   const tabs=Object.keys(workflows);
   if(!tabs.includes(kind)) kind='CRM';
+  const decisions=new Map(db.prepare('SELECT * FROM prospect_decisions').all().map(d=>[JSON.stringify([d.record_id,d.stage,d.role]),d.decision]));
+  function reviews(r){
+    if(r.kind!=='CRM')return '';
+    const es=lang==='es';
+    return '<details><summary>'+(es?'Borradores por departamento':'Department drafts')+'</summary>'+departmentalDrafts(r.title,workflows.CRM.indexOf(r.stage),lang).map(d=>{
+      const prior=decisions.get(JSON.stringify([r.id,r.stage,d.role]));
+      const draft=db.prepare('SELECT es,en FROM prospect_ai WHERE record_id=? AND stage=? AND role=?').get(r.id,r.stage,d.role);
+      const shown=draft?.[lang]||d.text;
+      const signature=createHash('sha256').update(shown).digest('hex');
+      const controls=prior ? (prior==='accepted'?(es?'Aprobado':'Approved'):(es?'Descartado':'Dismissed')) : `<form method="post" action="/prospect-review"><input type="hidden" name="language" value="${lang}"><input type="hidden" name="signature" value="${signature}"><input type="hidden" name="id" value="${r.id}"><input type="hidden" name="stage" value="${escape(r.stage)}"><input type="hidden" name="role" value="${escape(d.role)}"><button name="decision" value="accepted">${es?'Aprobar':'Approve'}</button><button name="decision" value="dismissed">${es?'Descartar':'Dismiss'}</button></form>`;
+      const ai=db.prepare('SELECT es,en FROM prospect_ai WHERE record_id=? AND stage=? AND role=?').get(r.id,r.stage,d.role);
+      const text=ai && !prior ? ai[lang] : d.text;
+      const reviewed=db.prepare('SELECT text FROM prospect_review_snapshot WHERE record_id=? AND stage=? AND role=?').get(r.id,r.stage,d.role);
+      return '<h4>'+escape(d.label)+'</h4><p>'+escape(reviewed?.text||text)+'</p>'+controls;
+    }).join('')+'</details>';
+  }
   const rows=db.prepare('SELECT records.*, contact, source, next_action FROM records LEFT JOIN prospect_details ON records.id=prospect_details.record_id ORDER BY length(due)=0,due,id DESC').all();
   const sync=db.prepare('SELECT * FROM sync').all();
   const review=rows.filter(r=>r.due && r.due<=today() && !['Ganado','Cerrado','Archivado','Completado'].includes(r.stage));
-  return `<!doctype html><html lang="${lang}"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Opervix Headquarters</title><style>
+  return `<!doctype html><html lang="${lang}"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Opervix HQ CRM</title><style>
   *{box-sizing:border-box}body{margin:0;background:#f8f6f0;color:#172c42;font:16px system-ui}header{background:#142a40;color:white;padding:20px 5%;display:flex;gap:18px;align-items:center}header img{width:56px}main{max-width:1250px;margin:auto;padding:24px}h1{font:2rem Georgia;margin:0}h2{font:1.55rem Georgia}nav,.board,form{display:flex;gap:10px;flex-wrap:wrap}nav a,button{padding:9px 13px;border-radius:5px;background:#193852;color:white;text-decoration:none;border:0;cursor:pointer}a[aria-current=true]{background:#674f2c}.lane,details{background:#fff;border:1px solid #d9d4c8;padding:14px;border-radius:8px}.lane{flex:1;min-width:160px}article{border-top:2px solid #bcaa83;margin:10px 0;padding:10px 0}input,select,textarea{padding:8px;max-width:100%}small{color:#536271}details{margin:12px 0}summary{cursor:pointer;font-weight:600}label{display:grid;gap:4px}p{overflow-wrap:anywhere}</style>
-  <header><img alt="Opervix" src="/opervix-logo-luxury.webp"><h1>Headquarters</h1><nav style="margin-left:auto" aria-label="Idioma / Language">${["es","en"].map(code=>`<a lang="${code}" aria-current="${code===lang}" href="/?view=${encodeURIComponent(kind)}&amp;lang=${code}">${code==="es"?"Español":"English"}</a>`).join("")}</nav></header><main><nav>${tabs.map(t=>`<a aria-current="${kind===t}" href="/?view=${encodeURIComponent(t)}">${translate(t,lang)}</a>`).join('')}</nav>
+  <header><img alt="Opervix" src="/opervix-logo-luxury.webp"><h1>Opervix HQ CRM</h1><nav style="margin-left:auto" aria-label="Idioma / Language">${["es","en"].map(code=>`<a lang="${code}" aria-current="${code===lang}" href="/?view=${encodeURIComponent(kind)}&amp;lang=${code}">${code==="es"?"Español":"English"}</a>`).join("")}</nav></header><main><nav>${tabs.map(t=>`<a aria-current="${kind===t}" href="/?view=${encodeURIComponent(t)}">${translate(t,lang)}</a>`).join('')}</nav>
   <h2>${t(kind)}</h2><details><summary>${t("Crear registro")}</summary><form method="post" action="/record"><input type="hidden" name="kind" value="${kind}"><label>${t("Nombre")}<input required maxlength="180" name="title"></label><label>${t("Responsable")}<select name="owner">${choices(roles)}</select></label><label>${t("Vencimiento")}<input type="date" name="due"></label>${kind==="CRM"?`<label>${t("Contacto comercial")}<input name="contact" maxlength="240"></label><label>${t("Fuente")}<input name="source" maxlength="500"></label><label>${t("Próxima acción")}<input name="next_action" maxlength="500"></label>`:""}<label>${t("Notas")}<textarea maxlength="2000" name="notes"></textarea></label><button>${t("Guardar")}</button></form></details>
-  <div class="board">${workflows[kind].map(stage=>`<section class="lane"><strong>${t(stage)}</strong>${rows.filter(r=>r.kind===kind&&r.stage===stage).map(r=>`<article><b>${escape(r.title)}</b><p>${escape(r.notes)}</p>${[[t("Contacto comercial"),r.contact],[t("Fuente"),r.source],[t("Próxima acción"),r.next_action]].filter(([,v])=>v).map(([label,value])=>`<p><strong>${label}</strong> · ${escape(value)}</p>`).join("")}<small>${escape(t(r.owner))} · ${escape(r.due)}</small><form method="post" action="/stage"><input type="hidden" name="id" value="${r.id}"><label>${t("Etapa")}<select name="stage">${choices([stage,...workflows[kind].filter(s=>s!==stage)])}</select></label><button>${t("Actualizar")}</button></form></article>`).join('')}</section>`).join('')}</div>
+  <div class="board">${workflows[kind].map(stage=>`<section class="lane"><strong>${t(stage)}</strong>${rows.filter(r=>r.kind===kind&&r.stage===stage).map(r=>`<article><b>${escape(r.title)}</b><p>${escape(r.notes)}</p>${[[t("Contacto comercial"),r.contact],[t("Fuente"),r.source],[t("Próxima acción"),r.next_action]].filter(([,v])=>v).map(([label,value])=>`<p><strong>${label}</strong> · ${escape(value)}</p>`).join("")}<small>${escape(t(r.owner))} · ${escape(r.due)}</small><form method="post" action="/stage"><input type="hidden" name="id" value="${r.id}"><label>${t("Etapa")}<select name="stage">${choices([stage,...workflows[kind].filter(s=>s!==stage)])}</select></label><button>${t("Actualizar")}</button></form>${reviews(r)}</article>`).join('')}</section>`).join('')}</div>
   <h2>${t("Seguimiento ejecutivo")}</h2>${review.map(r=>`<p>${escape(r.due)} · ${escape(t(r.owner))} · ${escape(r.title)}</p>`).join('') || t('Sin vencimientos pendientes para hoy.')}
-  <details><summary>${t("Análisis con IA")}</summary><form method="post" action="/brief"><label>${t("Perspectiva")}<select name="role">${choices(analysisRoles)}</select></label><button>${t("Analizar registros")}</button></form><h3>${t("Borradores para revisar")}</h3>${db.prepare('SELECT a.* FROM advice a LEFT JOIN advice_review r ON r.advice_id=a.id WHERE r.advice_id IS NULL ORDER BY a.id DESC').all().map(a=>`<article><b>${escape(t(a.role))}</b> · ${escape(a.created)}<p style="white-space:pre-wrap">${escape(a.brief)}</p><form method="post" action="/review"><input type="hidden" name="id" value="${a.id}"><button name="decision" value="accepted">${t("Aceptar")}</button><button name="decision" value="dismissed">${t("Descartar")}</button></form></article>`).join('') || t("Sin borradores pendientes.")}</details>
+  <details><summary>${t("Análisis con IA")}</summary><form method="post" action="/brief"><label>${t("Perspectiva")}<select name="role">${choices(analysisRoles)}</select></label><button>${t("Analizar registros")}</button></form><h3>${t("Borradores para revisar")}</h3>${db.prepare('SELECT a.* FROM advice a LEFT JOIN advice_review r ON r.advice_id=a.id WHERE r.advice_id IS NULL ORDER BY a.id DESC').all().map(a=>`<article><b>${escape(t(a.role))}</b> · ${escape(a.created)}<p style="white-space:pre-wrap">${escape(a.brief)}</p><form method="post" action="/review"><input type="hidden" name="id" value="${a.id}"><button name="decision" value="accepted">${t("Aceptar")}</button><button name="decision" value="dismissed">${t("Descartar")}</button></form>${reviews(r)}</article>`).join('') || t("Sin borradores pendientes.")}</details>
   <h2>${t("Conexiones corporativas")}</h2>${sync.map(s=>`<details><summary>${escape(t(s.source))} · ${escape(t(s.status))}</summary><small>${t("Último intento")} ${escape(s.checked)}</small>${db.prepare('SELECT * FROM feed WHERE source=? ORDER BY department,title').all(s.source).map(f=>`<p>${escape(t(f.department))} · ${escape(f.title.replace(/^(Correo|Agenda)(?= ·)/, prefix=>t(prefix)).replace(/\(Sin asunto\)$/,()=>t('(Sin asunto)')))}</p>`).join('')}</details>`).join('')}</main></html>`;
 }
 export async function automaticAnalysis(db, env, request = fetch) {
@@ -236,6 +307,7 @@ export function start(env=process.env) {
     let status='Falló la actualización';
     try {
       await synchronize(db,env);
+      await generateProspectDrafts(db,env);
       status=await automaticAnalysis(db,env);
     } catch { /* The next cycle retries failed work. */ }
     try {
@@ -250,9 +322,19 @@ export function start(env=process.env) {
     if(['es','en'].includes(requested))res.setHeader('Set-Cookie','og_lang='+lang+'; Path=/; SameSite=Lax; HttpOnly');
     const fail=(code,msg)=>{res.writeHead(code);res.end(translate(msg,lang))};
     res.setHeader('Cache-Control','no-store');
+    if (requestUrl.pathname === '/integrations/website/requests' && req.method === 'POST') {
+      if (!env.OG_WEBSITE_INTAKE_KEY || env.OG_WEBSITE_INTAKE_KEY.length < 32 || !timingSafeEqual(hash(req.headers.authorization || ''),hash('Bearer '+env.OG_WEBSITE_INTAKE_KEY))) return fail(401,'Acceso privado');
+      if (req.headers['content-type']?.split(';')[0] !== 'application/json') return fail(415,'Formato inválido');
+      try {
+        const chunks=[]; let size=0;
+        for await (const chunk of req) {size+=chunk.length; if(size>20000)return fail(413,'Formulario demasiado grande'); chunks.push(chunk);}
+        const created=captureWebsiteRequest(db,JSON.parse(Buffer.concat(chunks).toString('utf8')));
+        res.writeHead(created?201:200); return res.end();
+      } catch(error) {return fail(error instanceof TypeError || error instanceof SyntaxError ? 400 : 500,'No se pudo completar la operación');}
+    }
     res.setHeader('X-Content-Type-Options','nosniff');
     res.setHeader('Content-Security-Policy',"default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; form-action 'self'; frame-ancestors 'none'");
-    if(!timingSafeEqual(expected,hash(req.headers.authorization || ''))) {res.setHeader('WWW-Authenticate','Basic realm="Opervix Headquarters"');return fail(401,'Acceso privado');}
+    if(!timingSafeEqual(expected,hash(req.headers.authorization || ''))) {res.setHeader('WWW-Authenticate','Basic realm="Opervix HQ CRM"');return fail(401,'Acceso privado');}
     try {
       const url=new URL(req.url,'http://localhost');
       if(req.method==='GET' && url.pathname==='/opervix-logo-luxury.webp') {
@@ -273,12 +355,34 @@ export function start(env=process.env) {
         db.exec('BEGIN');
         try {
           const result=db.prepare('INSERT INTO records(kind,title,owner,stage,due,notes) VALUES(?,?,?,?,?,?)').run(kind,data.title.trim(),data.owner,workflows[kind][0],data.due||'',data.notes||'');
-          if(kind==='CRM')db.prepare('INSERT INTO prospect_details VALUES(?,?,?,?)').run(result.lastInsertRowid,contact,source,next_action);
+          if(kind==='CRM')queueProspectReviews(db,result.lastInsertRowid,workflows.CRM[0]); if(kind==='CRM')db.prepare('INSERT INTO prospect_details VALUES(?,?,?,?)').run(result.lastInsertRowid,contact,source,next_action);
           db.exec('COMMIT');
         } catch(error) { db.exec('ROLLBACK'); throw error; }
       }else if(url.pathname==='/stage'){
         const row=db.prepare('SELECT kind FROM records WHERE id=?').get(data.id);if(!row||!workflows[row.kind].includes(data.stage))return fail(400,'Etapa inválida');
-        kind=row.kind;db.prepare('UPDATE records SET stage=? WHERE id=?').run(data.stage,data.id);
+        kind=row.kind;
+        db.exec('BEGIN IMMEDIATE');
+        try {
+          db.prepare('UPDATE records SET stage=? WHERE id=?').run(data.stage,data.id);
+          if (kind==='CRM') queueProspectReviews(db,data.id,data.stage);
+          db.exec('COMMIT');
+        } catch(error) {db.exec('ROLLBACK'); throw error;}
+      }else if(url.pathname==='/prospect-review'){
+        if(!analysisRoles.includes(data.role)||!['accepted','dismissed'].includes(data.decision))return fail(400,'Registro inválido');
+        const card=db.prepare("SELECT id,title,stage FROM records WHERE kind='CRM' AND id=? AND stage=?").get(data.id,data.stage);
+        if(!card)return fail(409,'Registro inválido');
+        const language=data.language==='en'?'en':'es';
+        const draft=db.prepare('SELECT es,en FROM prospect_ai WHERE record_id=? AND stage=? AND role=?').get(card.id,card.stage,data.role);
+        const reviewedText=draft?.[language]||departmentalDrafts(card.title,workflows.CRM.indexOf(card.stage),language).find(d=>d.role===data.role).text;
+        if(data.signature!==createHash('sha256').update(reviewedText).digest('hex'))return fail(409,'Recarga la ficha para revisar el borrador actual.');
+        db.exec('BEGIN IMMEDIATE');
+        try{
+        const changed=db.prepare("INSERT OR IGNORE INTO prospect_decisions SELECT id,stage,?,?,? FROM records WHERE kind='CRM' AND id=? AND stage=?").run(data.role,data.decision,new Date().toISOString(),data.id,data.stage);
+        if(!changed.changes){db.exec('ROLLBACK');return fail(409,'Registro inválido');}
+        db.prepare('INSERT INTO prospect_review_snapshot VALUES(?,?,?,?)').run(card.id,card.stage,data.role,reviewedText);
+        db.exec('COMMIT');
+        }catch(error){db.exec('ROLLBACK');throw error;}
+        kind='CRM';
       }else if(url.pathname==='/review'){
         if(!['accepted','dismissed'].includes(data.decision))return fail(400,'Registro inválido');
         const row=db.prepare('SELECT id FROM advice WHERE id=?').get(data.id || '');
@@ -299,6 +403,7 @@ export function start(env=process.env) {
   }).listen(Number(env.OG_HQ_PORT||4180),'127.0.0.1');
 }
 if(process.argv[1] && import.meta.url===pathToFileURL(process.argv[1]).href)start();
+
 
 
 
