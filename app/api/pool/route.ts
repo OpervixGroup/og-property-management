@@ -3,7 +3,7 @@ import {missingOwnerSupport} from '@/lib/month-close';
 import {listDocuments} from '@/lib/document-storage';
 import {canonicalRecord} from '@/lib/workflow-controls';
 import {systemLog} from '@/lib/system-log';
-import {load,save} from '@/lib/storage';
+import {load,prepareWorkspaceSave} from '@/lib/storage';
 import {getChatGPTUser} from '@/app/chatgpt-auth';
 import {fullAccess,sameOrigin,body} from '@/lib/server/request';
 import {auditAccess} from '@/lib/audit-center';
@@ -14,7 +14,7 @@ function missingFrom(previous: readonly {id:string}[] | undefined) {
 }
 
 export async function GET(){try{const u=fullAccess(await getChatGPTUser());const snapshot=await load(u.userId);if(!auditAccess(u.role))snapshot.data.audit=[];return Response.json(snapshot,{headers:{'Cache-Control':'private, no-store'}});}catch{return Response.json({error:'Access denied or records unavailable'},{status:403});}}
-export async function POST(request:Request){try{sameOrigin(request);const u=fullAccess(await getChatGPTUser(),true),p=await body(request,4000000);if(!Number.isInteger(p.revision)||typeof p.operation!=='string'||!p.operation||p.operation.length>100)throw Error('Invalid save request');const old=await load(u.userId,p.operation);if(old.operationApplied)return Response.json(old);if(p.revision!==old.revision)throw Error('CONFLICT: Records changed. Reload before saving.');if(!!p.data===!!p.changes)throw Error('Send one workspace record or revision-bound changes');const incoming=p.changes?applyRecordPatch(old.data,p.changes):p.data;if(!incoming||!Array.isArray(incoming.audit))throw Error('Invalid record payload');
+export async function POST(request:Request){try{sameOrigin(request);const u=fullAccess(await getChatGPTUser(),true),p=await body(request,4000000);if(!Number.isInteger(p.revision)||typeof p.operation!=='string'||!p.operation||p.operation.length>100)throw Error('Invalid save request');const prepared=await prepareWorkspaceSave(u.userId,p.operation);const old=prepared.snapshot();if(old.operationApplied)return Response.json(old);if(p.revision!==old.revision)throw Error('CONFLICT: Records changed. Reload before saving.');if(!!p.data===!!p.changes)throw Error('Send one workspace record or revision-bound changes');const incoming=p.changes?applyRecordPatch(old.data,p.changes):p.data;if(!incoming||!Array.isArray(incoming.audit))throw Error('Invalid record payload');
  if(canonicalRecord(incoming.workflow??null)!==canonicalRecord(old.data.workflow??null))throw Error('Use the approval workflow to change approvals or record states');
  for(const chart of (incoming.glControls?.charts ?? []).filter(missingFrom(old.data.glControls?.charts))){if(typeof chart.source!=='string')throw Error('Invalid chart source');const hash=Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(chart.source)))).map(b=>b.toString(16).padStart(2,'0')).join('');if(hash!==chart.hash)throw Error('Chart source hash does not match uploaded file');}
  for(const key of ['contributions','events'] as const)for(const record of (incoming.closeControls?.[key] ?? []).filter(missingFrom(old.data.closeControls?.[key]))){record.reviewer=u.displayName;record.created=new Date().toISOString();}
@@ -33,5 +33,5 @@ export async function POST(request:Request){try{sameOrigin(request);const u=full
  for(const key of ['receipts','deposits','reviews'] as const)for(const record of (incoming.accounting?.bankWorkflow?.[key] ?? []).filter(missingFrom(old.data.accounting?.bankWorkflow?.[key]))){record.reviewer=u.displayName;record.created=new Date().toISOString();}
  // A client cannot supply the actor of a new audit event or rewrite an existing audit event.
  audit(incoming,'Workspace saved',u.displayName+' · changes saved with immutable revision history');const oldIds=new Set(old.data.audit.map(e=>e.id));for(const event of incoming.audit)if(!oldIds.has(event.id)){event.actor=u.displayName;event.actorId=u.authId;event.at=new Date().toISOString();}
- const saved=await save(u.userId,p.revision,p.operation,incoming);await systemLog(u.userId,u.displayName,'Records','Info','Workspace saved','Revision '+saved.revision+' · Supabase PostgreSQL');return Response.json(saved);
+ const saved=await prepared.commit(p.revision,incoming);await systemLog(u.userId,u.displayName,'Records','Info','Workspace saved','Revision '+saved.revision+' · Supabase PostgreSQL');return Response.json(saved);
  }catch(e){const message=e instanceof Error?e.message:'Save failed';return Response.json({error:message},{status:message.startsWith('CONFLICT')?409:400});}}
