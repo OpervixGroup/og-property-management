@@ -8,7 +8,7 @@ await prepareModels(root,['record-patch','seed','month-close','workflow-controls
 let request=stripTypeScriptTypes(await readFile(new URL('../lib/server/request.ts',import.meta.url),'utf8'),{mode:'transform'}).replace("'@/lib/access-policy'","'./access-policy.mjs'");
 await writeFile(new URL('request.mjs',root),request);
 await writeFile(new URL('auth.mjs',root),"let user=null;export function setup(v){user=v;}export async function getChatGPTUser(){return user;}");
-await writeFile(new URL('storage.mjs',root),"import {validate} from './pool.mjs';let old;export let saves=0;export function setup(data){old=structuredClone(data);saves=0;}export async function load(){return {data:structuredClone(old),revision:1};}export async function save(user,revision,operation,data){validate(old,data);saves++;return {data,revision:2};}");
+await writeFile(new URL('storage.mjs',root),"import {validate} from './pool.mjs';let old;export let saves=0;export function setup(data){old=structuredClone(data);saves=0;}export async function load(){return {data:structuredClone(old),revision:1};}export async function prepareWorkspaceSave(user,operation){const snapshot=await load();return {snapshot:()=>snapshot,commit:(revision,data)=>save(user,revision,operation,data)};}export async function save(user,revision,operation,data){validate(old,data);saves++;return {data,revision:2};}");
 await writeFile(new URL('documents.mjs',root),"let docs=[];export function setup(v){docs=v;}export async function listDocuments(){return docs;}");
 await writeFile(new URL('system-log.mjs',root),'export async function systemLog(){}');
 let code=stripTypeScriptTypes(await readFile(new URL('../app/api/pool/route.ts',import.meta.url),'utf8'),{mode:'transform'});
