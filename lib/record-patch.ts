@@ -7,9 +7,16 @@ const equal=(a:unknown,b:unknown)=>JSON.stringify(a)===JSON.stringify(b);
 export function recordPatch(before:unknown,after:unknown):RecordPatch[]{
  const patches:RecordPatch[]=[];
  function visit(a:unknown,b:unknown,path:string[]){
+  if(a===b)return;
+  if(plain(a)&&plain(b)&&Object.keys(a).every(k=>Object.hasOwn(b,k))){
+   for(const key of Object.keys(b))visit(a[key],b[key],[...path,key]);
+   return;
+  }
+  if(Array.isArray(a)&&Array.isArray(b)&&b.length>=a.length&&a.every((v,i)=>v===b[i]||equal(v,b[i]))){
+   if(b.length>a.length)patches.push({path,kind:'append',value:b.slice(a.length)});
+   return;
+  }
   if(equal(a,b))return;
-  if(Array.isArray(a)&&Array.isArray(b)&&b.length>=a.length&&a.every((v,i)=>equal(v,b[i]))){patches.push({path,kind:'append',value:b.slice(a.length)});return;}
-  if(plain(a)&&plain(b)&&Object.keys(a).every(k=>Object.hasOwn(b,k))){for(const key of Object.keys(b))visit(a[key],b[key],[...path,key]);return;}
   patches.push({path,kind:'set',value:b});
  }
  visit(before,after,[]);return patches;
