@@ -13,7 +13,7 @@ export function UnitRecordLink({id,children}:{id:string;children:ReactNode}){con
 export default function RecordLinksProvider({data,period,persist,busy,openStatement,children}:{data:Data;period:string;persist:(d:Data,message?:string)=>Promise<boolean>;busy:boolean;openStatement:(id:string)=>void;children:ReactNode}){const [unit,setUnit]=useState(''),[detail,setDetail]=useState<Detail|null>(null);const [linked,setLinked]=useState<{tenant:string;month:string;task:'Charge'|'Credit'|'Receipt'}|null>(null);
 useEffect(()=>{
  const p=new URLSearchParams(window.location.search), task=p.get('task'),tenant=p.get('tenant'),unitId=p.get('unit'),month=p.get('month');
- if((task==='Charge'||task==='Credit'||task==='Receipt') && tenant && unitId && month && data.periods.some(r=>r.month===month) && data.units.some(u=>u.id===unitId) && data.operations?.tenants.some(t=>t.unitId===unitId && t.id===tenant)){
+ if((task==='Charge'||task==='Credit'||task==='Receipt') && tenant && unitId && month && data.periods.some(r=>r.month===month) && data.units.some(u=>u.id===unitId) && data.operations?.tenants?.some(t=>t.unitId===unitId && t.id===tenant)){
   setLinked({tenant,month,task});setUnit(unitId);
  }
 },[]);
